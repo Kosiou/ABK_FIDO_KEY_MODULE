@@ -19,16 +19,15 @@ internal class WebAuthnCtapBridge(
 ) {
     private var cid: Int = -1
 
-    fun getAssertion(request: ProviderGetCredentialRequest): String {
-        val option = request.credentialOptions
-            .filterIsInstance<GetPublicKeyCredentialOption>()
-            .firstOrNull()
-            ?: error("missing public key credential option")
-        val json = option.requestJson
-        Log.i(TAG, "getAssertion requestJson=$json")
-        val o = JSONObject(json)
-        val rpId = o.optString("rpId").ifBlank { error("missing rpId") }
-        val clientData = clientData("webauthn.get", o.getString("challenge"), resolveOrigin(request.callingAppInfo, rpId))
+    fun getAssertion(request: ProviderGetCredentialRequest, rpId: String, selected: ByteArray): String {
+        require(selected.size == 32)
+        val option = request.credentialOptions.filterIsInstance<GetPublicKeyCredentialOption>()
+            .firstOrNull {
+                val filter = PasskeyFilter.parse(JSONObject(it.requestJson))
+                filter.rpId == rpId && filter.accepts(selected)
+            } ?: error("Selected passkey is no longer allowed")
+        val o = JSONObject(option.requestJson)
+        val clientData = clientData("webauthn.get", o.getString("challenge"), resolveOrigin(request.callingAppInfo))
         // A privileged browser builds and hashes the real clientDataJSON itself,
         // hands us only that hash, and substitutes its own clientDataJSON into
         // the response it returns to the site. Signing the clientData we built
@@ -38,36 +37,20 @@ internal class WebAuthnCtapBridge(
         // back to hashing our own clientData only when none was supplied.
         val clientDataHash = option.clientDataHash ?: sha256(clientData)
         Log.i(TAG, "getAssertion clientDataHash browserSupplied=${option.clientDataHash != null}")
-        val allowCredentials: List<ByteArray> = o.optJSONArray("allowCredentials")?.let { array ->
-            (0 until array.length()).mapNotNull { index ->
-                val credential = array.getJSONObject(index)
-                val id = b64(credential.getString("id"))
-                // The kernel keys every credential by a 32-byte id, so a longer
-                // id cannot be one of ours. A relying party lists every passkey
-                // on the account here, including ones from other authenticators,
-                // and forwarding an oversized id makes the driver reject the
-                // whole request with CTAP2_ERR_INVALID_PARAMETER. Drop it and let
-                // the ids that can match — or resident-credential discovery —
-                // answer instead.
-                if (id.size > MAX_CREDENTIAL_ID) return@mapNotNull null
-                // CTAP2 credential descriptors use text keys, unlike the
-                // integer-keyed getAssertion request itself.
-                CborWriter().map(2)
-                    .text("type").text("public-key")
-                    .text("id").bytes(id)
-                    .build()
-            }
-        } ?: emptyList()
+        // Pin the assertion to the chosen ID even for discoverable credentials.
+        val descriptor = CborWriter().map(2).text("type").text("public-key")
+            .text("id").bytes(selected).build()
         val req = CborWriter().map(4)
             .int(1).text(rpId)
             .int(2).bytes(clientDataHash)
-            .int(3).array(allowCredentials)
+            .int(3).array(listOf(descriptor))
             .int(5).map(1).text("uv").bool(o.optString("userVerification") == "required")
             .build()
         val response = transact(CTAP_GET_ASSERTION, req)
         val authData = response.bytes(2) ?: error("missing authenticatorData")
         val signature = response.bytes(3) ?: error("missing signature")
-        val credentialId = response.mapBytes(1, 1) ?: byteArrayOf()
+        val credentialId = response.mapBytes(1, 1) ?: error("missing credential id")
+        check(credentialId.contentEquals(selected)) { "Unexpected credential id" }
         // The response's user entity (key 4) carries the account handle a
         // discoverable-credential login needs to identify who signed in.
         val userHandle = response.mapBytes(4, 1)
@@ -90,11 +73,10 @@ internal class WebAuthnCtapBridge(
         val createRequest = request.callingRequest as? CreatePublicKeyCredentialRequest
             ?: error("missing public key credential request")
         val json = createRequest.requestJson
-        Log.i(TAG, "makeCredential requestJson=$json")
         val o = JSONObject(json)
         val rp = o.getJSONObject("rp"); val user = o.getJSONObject("user")
         val challenge = o.getString("challenge")
-        val clientData = clientData("webauthn.create", challenge, resolveOrigin(request.callingAppInfo, rp.getString("id")))
+        val clientData = clientData("webauthn.create", challenge, resolveOrigin(request.callingAppInfo))
         // See getAssertion: a privileged browser supplies the clientDataHash and
         // overrides clientDataJSON in the response, so sign the supplied hash
         // when present and only hash our own clientData as a fallback.
@@ -188,20 +170,12 @@ internal class WebAuthnCtapBridge(
         val message = ByteArray(cbor.size + 1)
         message[0] = command.toByte()
         cbor.copyInto(message, 1)
-        Log.i(TAG, "CTAP >> cmd=0x${command.toString(16)} req=${hex(message)}")
         val out = hid.transceive(cid, 0x10, message)
-        Log.i(TAG, "CTAP << status=0x${(out.firstOrNull()?.toInt() ?: -1).and(0xff).toString(16)} resp=${hex(out)}")
+        Log.i(TAG, "CTAP << status=0x${(out.firstOrNull()?.toInt() ?: -1).and(0xff).toString(16)}")
         require(out.isNotEmpty() && out[0].toInt() == 0) { "CTAP status=${out.firstOrNull()?.toInt()}" }
         return CborReader(out.copyOfRange(1, out.size))
     }
 
-    /**
-     * The clientDataJSON origin. A browser calling on behalf of a website
-     * supplies the real web origin (e.g. https://github.com), which
-     * [CallingAppInfo.getOrigin] returns once the browser is matched against the
-     * privileged allowlist. Falls back to the same-origin web origin for an
-     * unrecognized browser, and to the package name for a non-browser caller.
-     */
     /**
      * Pull the credential id out of authenticator data. Layout: rpIdHash(32) +
      * flags(1) + signCount(4) + attestedCredentialData{ aaguid(16) +
@@ -260,17 +234,18 @@ internal class WebAuthnCtapBridge(
         return null
     }
 
-    private fun resolveOrigin(caller: CallingAppInfo, rpId: String): String {
-        // A WebAuthn origin is scheme://host[:port] with no trailing slash; the
-        // browser may hand back "https://github.com/", which the RP rejects.
-        val validated = privilegedAllowlist?.let { runCatching { caller.getOrigin(it) }.getOrNull() }
-        if (validated != null) return validated.removeSuffix("/")
-        val originSupplied = runCatching { caller.isOriginPopulated() }.getOrDefault(false)
-        return if (originSupplied) "https://$rpId" else caller.packageName
+    private fun resolveOrigin(caller: CallingAppInfo): String {
+        if (caller.isOriginPopulated()) {
+            val origin = caller.getOrigin(requireNotNull(privilegedAllowlist))
+            return requireNotNull(origin).removeSuffix("/")
+        }
+        val signer = caller.signingInfo.apkContentsSigners?.singleOrNull()
+            ?: error("Expected a single Android app signing certificate")
+        return androidOrigin(signer.toByteArray())
     }
 
-    private fun clientData(type: String, challenge: String, origin: String?): ByteArray =
-        JSONObject().put("type", type).put("challenge", challenge).put("origin", origin ?: "android:abk-fido").toString().toByteArray()
+    private fun clientData(type: String, challenge: String, origin: String): ByteArray =
+        JSONObject().put("type", type).put("challenge", challenge).put("origin", origin).toString().toByteArray()
 
     private fun b64(v: String) = Base64.decode(v, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     private fun enc(v: ByteArray) = Base64.encodeToString(v, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
@@ -280,8 +255,6 @@ internal class WebAuthnCtapBridge(
         const val TAG = "AbkFidoBridge"
         const val CTAP_MAKE_CREDENTIAL = 0x01
         const val CTAP_GET_ASSERTION = 0x02
-        /** The kernel store keys each credential by a fixed 32-byte id. */
-        const val MAX_CREDENTIAL_ID = 32
         /**
          * Constant DER prefix of a P-256 SubjectPublicKeyInfo: SEQUENCE {
          * AlgorithmIdentifier { ecPublicKey, prime256v1 }, BIT STRING { 0x04
@@ -293,7 +266,6 @@ internal class WebAuthnCtapBridge(
             0x86.toByte(), 0x48, 0xce.toByte(), 0x3d, 0x03, 0x01, 0x07, 0x03,
             0x42, 0x00, 0x04,
         )
-        fun hex(v: ByteArray): String = v.joinToString("") { "%02x".format(it) }
     }
 }
 

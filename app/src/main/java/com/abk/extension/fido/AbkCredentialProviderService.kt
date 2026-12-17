@@ -4,6 +4,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.os.CancellationSignal
 import android.os.OutcomeReceiver
+import kotlin.concurrent.thread
+import org.json.JSONObject
 import androidx.credentials.PublicKeyCredential
 import androidx.credentials.exceptions.ClearCredentialException
 import androidx.credentials.exceptions.CreateCredentialException
@@ -26,18 +28,33 @@ class AbkCredentialProviderService : CredentialProviderService() {
         cancellationSignal: CancellationSignal,
         callback: OutcomeReceiver<BeginGetCredentialResponse, GetCredentialException>,
     ) {
-        val entries = request.beginGetCredentialOptions
-            .filterIsInstance<BeginGetPublicKeyCredentialOption>()
-            .mapIndexed { index, option ->
-                PublicKeyCredentialEntry(
-                    context = this,
-                    username = getString(R.string.app_name),
-                    displayName = option.requestJson.rpIdOrFallback(),
-                    pendingIntent = activityIntent(1000 + index),
-                    beginGetPublicKeyCredentialOption = option,
-                )
+        // Reading metadata via libsu must not block the provider main thread.
+        thread(name = "abk-passkeys") {
+            val result = runCatching {
+                val records = FidoStoreManager.read()?.credentials().orEmpty()
+                val entries = request.beginGetCredentialOptions
+                    .filterIsInstance<BeginGetPublicKeyCredentialOption>()
+                    .flatMap { option ->
+                        val filter = runCatching { PasskeyFilter.parse(JSONObject(option.requestJson)) }
+                            .getOrNull() ?: return@flatMap emptyList()
+                        records.filter(filter::matches).map { record ->
+                            val label = record.userName.ifBlank { record.accountLabel(this) }
+                            PublicKeyCredentialEntry(
+                                context = this,
+                                username = label,
+                                displayName = record.accountLabel(this) + " · #" + (record.slot + 1),
+                                pendingIntent = activityIntent(1000, record),
+                                beginGetPublicKeyCredentialOption = option,
+                            )
+                        }
+                    }
+                BeginGetCredentialResponse.Builder().setCredentialEntries(entries).build()
             }
-        callback.onResult(BeginGetCredentialResponse.Builder().setCredentialEntries(entries).build())
+            if (!cancellationSignal.isCanceled) result.fold(
+                onSuccess = { callback.onResult(it) },
+                onFailure = { callback.onError(GetCredentialUnknownException(getString(R.string.provider_get_failed))) },
+            )
+        }
     }
 
     override fun onBeginCreateCredentialRequest(
@@ -66,14 +83,20 @@ class AbkCredentialProviderService : CredentialProviderService() {
         callback: OutcomeReceiver<Void?, ClearCredentialException>,
     ) = callback.onResult(null)
 
-    private fun activityIntent(requestCode: Int): PendingIntent = PendingIntent.getActivity(
-        this,
-        requestCode,
-        Intent(this, CredentialProviderActivity::class.java),
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-    )
+    private fun activityIntent(requestCode: Int, record: FidoCredentialRecord? = null): PendingIntent {
+        val target = Intent(this, CredentialProviderActivity::class.java)
+        if (record != null) {
+            // Extras alone do not differentiate PendingIntents. Never key by a reusable slot.
+            target.identifier = java.util.UUID.randomUUID().toString()
+            target.putExtra(EXTRA_ID, record.credId)
+            target.putExtra(EXTRA_RP, record.rpId)
+        }
+        return PendingIntent.getActivity(this, requestCode, target,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+    }
 
-    private fun String.rpIdOrFallback(): String = runCatching {
-        org.json.JSONObject(this).optString("rpId").ifBlank { getString(R.string.app_name) }
-    }.getOrDefault(getString(R.string.app_name))
+    companion object {
+        const val EXTRA_ID = "com.abk.extension.fido.credentialId"
+        const val EXTRA_RP = "com.abk.extension.fido.rpId"
+    }
 }

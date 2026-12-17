@@ -35,11 +35,17 @@ class CredentialProviderActivity : Activity() {
             val bridge = WebAuthnCtapBridge(endpoint, allowlist)
             val getRequest = PendingIntentHandler.retrieveProviderGetCredentialRequest(intent)
             if (getRequest != null) {
-                val responseJson = runCatching { bridge.getAssertion(getRequest) }.getOrElse {
+                val responseJson = runCatching {
+                    bridge.getAssertion(
+                        getRequest,
+                        requireNotNull(intent.getStringExtra(AbkCredentialProviderService.EXTRA_RP)),
+                        requireNotNull(intent.getByteArrayExtra(AbkCredentialProviderService.EXTRA_ID)),
+                    )
+                }.getOrElse {
                     Log.e(TAG, "getAssertion failed", it)
                     finishWithError(it.message ?: getString(R.string.provider_get_failed)); return
                 }
-                Log.i(TAG, "getAssertion ok: $responseJson")
+                Log.i(TAG, "getAssertion ok")
                 // Building the framework response can also throw (androidx
                 // validates the JSON into a PublicKeyCredential). Catch it here
                 // so a malformed response surfaces as a logged, reported error
@@ -61,7 +67,7 @@ class CredentialProviderActivity : Activity() {
                     Log.e(TAG, "makeCredential failed", it)
                     finishWithCreateError(it.message ?: getString(R.string.provider_create_failed)); return
                 }
-                Log.i(TAG, "makeCredential ok: $responseJson")
+                Log.i(TAG, "makeCredential ok")
                 runCatching {
                     val result = Intent()
                     PendingIntentHandler.setCreateCredentialResponse(result, CreatePublicKeyCredentialResponse(responseJson))

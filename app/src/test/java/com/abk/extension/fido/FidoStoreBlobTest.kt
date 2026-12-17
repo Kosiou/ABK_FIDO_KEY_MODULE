@@ -118,4 +118,31 @@ class FidoStoreBlobTest {
         assertNull(FidoStoreBlob.parse(bytes))
         assertNotNull(FidoStoreBlob.parse(bytes, ignoreCrc = true))
     }
+
+    @Test
+    fun passkeySelectionSurvivesDeletionAndRespectsAllowList() {
+        val first = record(0, "passkey.io")
+        val second = record(1, "passkey.io", "bob")
+        val store = FidoStoreBlob.empty().withCredential(first)!!.withCredential(second)!!
+            .withCredential(record(2, "other.example"))!!
+        val discovery = PasskeyFilter.parse(org.json.JSONObject("""{"rpId":"passkey.io"}"""))
+        assertEquals(listOf(0, 1), store.credentials().filter(discovery::matches).map { it.slot })
+        val remaining = store.withoutSlot(0).credentials()
+        assertEquals(listOf(1), remaining.filter(discovery::matches).map { it.slot })
+        fun only(id: ByteArray): PasskeyFilter {
+            val encoded = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(id)
+            return PasskeyFilter.parse(org.json.JSONObject(
+                """{"rpId":"passkey.io","allowCredentials":[{"type":"public-key","id":"$encoded"}]}"""
+            ))
+        }
+        assertTrue(remaining.none(only(first.credId)::matches))
+        assertTrue(remaining.none(only(ByteArray(65))::matches))
+        assertEquals(1, remaining.single(only(second.credId)::matches).slot)
+    }
+
+    @Test
+    fun appOriginUsesUnpaddedBase64UrlSha256() {
+        assertEquals("android:apk-key-hash:ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0",
+            androidOrigin("abc".toByteArray()))
+    }
 }
