@@ -1,0 +1,2 @@
+allow kernel metadata_file dir search
+allow kernel metadata_file file { open read write getattr }

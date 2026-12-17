@@ -33,6 +33,10 @@ abk_require_dir() {
 }
 
 abk_common_dir() {
+  if [ -n "${ABK_COMMON_DIR:-}" ]; then
+    printf '%s\n' "$ABK_COMMON_DIR"
+    return
+  fi
   abk_require_env KERNEL_ROOT
   printf '%s/common\n' "$KERNEL_ROOT"
 }
